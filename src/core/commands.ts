@@ -1,3 +1,7 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { matchGlob } from './glob';
+
 export type CommandClass = 'safe' | 'ask' | 'danger' | 'blocked';
 
 export interface Classification {
@@ -117,6 +121,49 @@ export function classifyCommand(command: string, opts: { orgWrites: 'ask' | 'blo
 }
 
 /** Short prefix used for "always allow" in a session: the program plus its first subcommand words. */
+/**
+ * Returns the workspace-relative path of a configured Python helper invocation.
+ *
+ * This is deliberately narrower than command classification. A helper may read a
+ * credential file internally, so it gets a distinct approval path, but only when
+ * the user has explicitly configured its workspace-relative path. Direct secret
+ * access is still handled by classifyCommand and remains blocked.
+ */
+export function configuredReadOnlyHelper(
+  command: string,
+  root: string,
+  cwd: string,
+  patterns: string[],
+): string | undefined {
+  if (!patterns.length || /[;&|<>`]|[$]\(/.test(command)) return undefined;
+  const first = splitSegments(command);
+  if (first.length !== 1) return undefined;
+
+  // Supported forms include `python helper.py`, `python -u helper.py`,
+  // `python.exe "path with spaces/helper.py"` and `py -3 helper.py`.
+  const match = /^\s*(?:py(?:thon)?|python3?)(?:\.exe)?(?:\s+-[^\s]+)*\s+(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s|$)/i.exec(command);
+  const script = match?.[1] || match?.[2] || match?.[3];
+  if (!script || !/\.py$/i.test(script)) return undefined;
+
+  const abs = path.resolve(cwd, script);
+  let realRoot: string;
+  let realScript: string;
+  try {
+    realRoot = fs.realpathSync(root);
+    realScript = fs.realpathSync(abs);
+  } catch {
+    return undefined;
+  }
+  const rel = path.relative(realRoot, realScript).split(path.sep).join('/');
+  if (!rel || rel.startsWith('../') || path.isAbsolute(rel)) return undefined;
+  try {
+    if (!fs.statSync(realScript).isFile()) return undefined;
+  } catch {
+    return undefined;
+  }
+  return patterns.some((pattern) => matchGlob(rel, pattern)) ? rel : undefined;
+}
+
 export function commandPrefix(command: string): string {
   const first = splitSegments(command)[0] ?? command;
   const words = first.split(/\s+/).filter((w) => !w.startsWith('-'));

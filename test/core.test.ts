@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { Agent, repairToolResults } from '../src/core/agent';
-import { classifyCommand, commandPrefix } from '../src/core/commands';
+import { classifyCommand, commandPrefix, configuredReadOnlyHelper } from '../src/core/commands';
 import { ConnectionConfig, loadConnection, missingSettings, parseEnv } from '../src/core/env';
 import { execCommand } from '../src/core/exec';
 import { matchGlob } from '../src/core/glob';
@@ -12,7 +12,7 @@ import { AzureOpenAIClient } from '../src/core/llm';
 import { assertWritable, GuardError, isSensitivePath, resolveInWorkspace } from '../src/core/paths';
 import { COMPACTION_PROMPT, systemPrompt } from '../src/core/prompt';
 import { loadRules, parseRule } from '../src/core/rules';
-import { lineDiff, newSessionState } from '../src/core/tools';
+import { lineDiff, newSessionState, redactCommandOutput } from '../src/core/tools';
 import { AbortError, ApprovalDecision, ApprovalRequest, ChatMessage, cleanImages, defaultPolicy, emptyUsage, Host, Policy, Todo, UiItem } from '../src/core/types';
 import { MockAzure, Responder } from './mockAzure';
 
@@ -210,10 +210,32 @@ describe('guards', () => {
     assert.throws(() => resolveInWorkspace(root, '.env'), GuardError);
     assert.throws(() => resolveInWorkspace(root, 'certs/server.pem'), GuardError);
     assert.ok(!isSensitivePath('.env.example'));
-    fs.symlinkSync(os.homedir(), path.join(root, 'escape'));
-    assert.throws(() => resolveInWorkspace(root, 'escape/secret.txt'), GuardError);
+    try {
+      fs.symlinkSync(os.homedir(), path.join(root, 'escape'));
+      assert.throws(() => resolveInWorkspace(root, 'escape/secret.txt'), GuardError);
+    } catch (e) {
+      assert.ok(['EACCES', 'EPERM'].includes((e as NodeJS.ErrnoException).code ?? ''), `unexpected symlink error: ${String(e)}`);
+    }
     assert.throws(() => assertWritable('docs/published/page.md', ['docs/published/**']), GuardError);
     assert.doesNotThrow(() => assertWritable('docs/drafts/page.md', ['docs/published/**']));
+  });
+  it('recognizes only explicitly configured Python investigators', () => {
+    fs.mkdirSync(path.join(root, 'tools'));
+    fs.writeFileSync(path.join(root, 'tools/investigate.py'), 'print("ok")\n');
+    const helpers = ['tools/investigate.py'];
+    assert.equal(configuredReadOnlyHelper('python tools/investigate.py --spec a.json', root, root, helpers), 'tools/investigate.py');
+    assert.equal(configuredReadOnlyHelper('py -3 "tools/investigate.py"', root, root, helpers), 'tools/investigate.py');
+    assert.equal(configuredReadOnlyHelper('python investigate.py', root, path.join(root, 'tools'), helpers), 'tools/investigate.py');
+    assert.equal(configuredReadOnlyHelper('python tools/investigate.py', root, root, []), undefined);
+    assert.equal(configuredReadOnlyHelper('python tools/investigate.py & type .env', root, root, helpers), undefined);
+    assert.equal(configuredReadOnlyHelper('python -c "print(1)"', root, root, helpers), undefined);
+    assert.equal(configuredReadOnlyHelper('python tools/other.py', root, root, ['tools/*.py']), undefined);
+  });
+  it('redacts labeled credentials from command output', () => {
+    const out = redactCommandOutput('username: alice\npassword="pw"\nAuthorization: Bearer abc.def\n<n1:sessionId>session-value</n1:sessionId>\nrows: 3');
+    for (const secret of ['alice', 'pw"', 'abc.def', 'session-value']) assert.ok(!out.includes(secret), `${secret} leaked: ${out}`);
+    assert.match(out, /rows: 3/);
+    assert.match(out, /Bearer \[REDACTED\]/);
   });
   it('produces a compact diff', () => {
     const d = lineDiff('a\nb\nc\nd\ne', 'a\nb\nX\nd\ne');
@@ -363,6 +385,19 @@ describe('agent loop', () => {
     assert.equal(host.approvals[0].danger, true);
     assert.equal(host.approvals[0].canAlways, false);
     assert.match(host.approvals[0].reason!, /Salesforce org/);
+  });
+
+  it('requires approval for configured helpers even when all commands auto-approve', async () => {
+    fs.mkdirSync(path.join(root, 'tools'));
+    fs.writeFileSync(path.join(root, 'tools/investigate.py'), 'print("ok")\n');
+    mock.responder = scripted([{ toolCalls: [{ name: 'run_command', args: { command: 'python tools/investigate.py --preflight' } }] }, { content: 'ok' }]);
+    const host = new TestHost();
+    host.decide = () => ({ decision: 'reject' });
+    const { agent } = makeAgent({ host, policy: { autoApproveAllCommands: true, readOnlyHelpers: ['tools/investigate.py'] } });
+    await agent.run('investigate');
+    assert.equal(host.approvals.length, 1);
+    assert.equal(host.approvals[0].canAlways, false);
+    assert.match(host.approvals[0].reason!, /configured read-only helper/);
   });
 
   it('remembers "always allow" for a command prefix within the chat', async () => {

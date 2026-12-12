@@ -107,6 +107,7 @@ export class ChatController implements Host {
       autoApproveSafeCommands: c.get('autoApprove.safeCommands', true),
       autoApproveAllCommands: c.get('autoApprove.allCommands', false),
       orgWrites: c.get<'ask' | 'block'>('salesforce.orgWrites', 'ask'),
+      readOnlyHelpers: c.get<string[]>('readOnlyHelpers', []),
       protectedPaths: c.get<string[]>('protectedPaths', []),
       maxTurns: c.get('limits.maxTurns', 150),
       commandTimeoutSeconds: c.get('limits.commandTimeoutSeconds', 120),
@@ -195,14 +196,15 @@ export class ChatController implements Host {
 
     const shell = this.cfg().get<string>('shell') || undefined;
     const rules = loadRules(root);
+    const policy = this.policy();
     const agent = new Agent({
       llm: this.client(conn),
       host: this,
       root,
-      policy: this.policy(),
+      policy,
       rules,
       mode: this.mode,
-      system: systemPrompt({ root, mode: this.mode, rules, shell }),
+      system: systemPrompt({ root, mode: this.mode, rules, shell, readOnlyHelpers: policy.readOnlyHelpers }),
       session: this.session,
       usage: this.usage,
       signal: this.abort.signal,

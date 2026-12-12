@@ -8,7 +8,7 @@ It is not tied to a language or stack. It works on any codebase you can open as 
 
 ## Install
 
-1. In VS Code: **Extensions** → **…** menu → **Install from VSIX…** → choose `forge-agent-0.2.0.vsix`.
+1. In VS Code: **Extensions** → **…** menu → **Install from VSIX…** → choose `forge-agent-0.2.1.vsix`.
 2. Open the **Forge Agent** icon in the activity bar.
 3. Click **Open connection file** (or run **Forge: Set Up Azure OpenAI Connection**). This creates `~/.forge-agent/.env`. Fill it in and save:
 
@@ -64,6 +64,8 @@ These hold whatever the model decides:
 - **Protected paths.** Globs in `forge.protectedPaths` are read-only for the agent, for example `docs/published/**`.
 - **Destructive commands** (`rm -rf`, `git push`, `git reset --hard`, piping a download into a shell, …) always ask.
 - **Changes to remote systems.** Commands recognised as changing a remote system ask every time and can never be set to "always allow". See the next section.
+- **Delegated read-only helpers.** A Python script listed in `forge.readOnlyHelpers` may read credentials internally to run a remote read-only investigation. Forge asks before every run, even with all commands set to auto-approve, never offers "always allow" for it, and refuses it in Read-only mode. See [Running a credential-backed read-only investigator](#running-a-credential-backed-read-only-investigator).
+- **Command output is redacted.** Labelled credentials in command output (`password: …`, `token=…`, `Authorization: Bearer …`, SOAP elements such as `<sessionId>`) are replaced with `[REDACTED]` before the model sees them. This is a last-resort guard, not permission for a script to print secrets.
 - **Sub-agents are read-only.**
 
 A command is treated as read-only only if every part of it is on a known list (`ls`, `git status`, `git diff`, …) and it has no redirection or substitution. Everything else asks.
@@ -73,6 +75,29 @@ A command is treated as read-only only if every part of it is on a known list (`
 Anything you can do from a terminal, the agent can do with your approval: cloud CLIs, database clients, platform tools. It uses the sign-ins already on your machine and cannot sign in by itself.
 
 A CLI the agent does not know is treated cautiously: by default every command asks first. For CLIs it has rules for, read-only commands run on their own and changes always ask. The first such rule set is for the Salesforce CLI (`sf`): queries and describes run unprompted, while deploys, data changes, anonymous Apex and package installs ask every time, or are refused outright if `forge.salesforce.orgWrites` is `block`. Rule sets for other CLIs can be added in `src/core/commands.ts`.
+
+## Running a credential-backed read-only investigator
+
+The agent may not read `.env` files, so it cannot pass credentials to a script. When you need live evidence from a remote system (for example a Salesforce org), write or review a helper script that signs in by itself, and list it in the workspace's `.vscode/settings.json`:
+
+```json
+{
+  "forge.readOnlyHelpers": [
+    "system/tools/salesforce_readonly_investigator.py"
+  ]
+}
+```
+
+Globs are allowed. Forge then treats `python <helper>.py …` (also `py -3`, `python3`, `python.exe`) as a delegated helper, but only when the command has no chaining, pipes, redirection or substitution and the script resolves to a file inside the workspace. A command that mentions `.env` or a credential store stays blocked either way.
+
+List only helpers whose source you have reviewed. A helper must:
+
+- read its credentials itself, and never print them or take them as arguments;
+- only read from the remote system: no DML, deploy, or `sf org login`, and no session registered in a CLI auth store;
+- write evidence only to its own folder inside the workspace, without usernames, tokens or passwords;
+- report errors without URLs, usernames or credentials.
+
+The agent is told to read the helper's source before running it, to set `timeout_seconds` for a long pull, and to stop and report if the helper prints a credential.
 
 ## Project rules
 
@@ -104,6 +129,7 @@ A rule with `alwaysApply: true` (or no frontmatter) is always in effect. A rule 
 | `forge.azure.subagentDeployment` | empty | A cheaper deployment for sub-agents and summaries |
 | `forge.autoApprove.*` | safe commands only | What runs without asking |
 | `forge.protectedPaths` | `[]` | Globs the agent may not write |
+| `forge.readOnlyHelpers` | `[]` | Reviewed Python helpers that may sign in by themselves for read-only investigations; always ask |
 | `forge.shell` | system default | Shell for commands (`cmd.exe` on Windows) |
 
 ## Limits in this version
@@ -121,7 +147,7 @@ A rule with `alwaysApply: true` (or no frontmatter) is always in effect. A rule 
 npm install
 npm test          # core tests against a mock Azure endpoint
 npm run build     # dist/extension.js and dist/webview.js
-npm run package   # forge-agent-0.2.0.vsix
+npm run package   # forge-agent-0.2.1.vsix
 ```
 
 Press F5 in VS Code to run the extension in a development window. `src/core` has no VS Code dependency, so the same agent can be driven from a CLI or a test.

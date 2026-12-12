@@ -2,7 +2,7 @@
   "name": "forge-agent",
   "displayName": "Forge Agent",
   "description": "An autonomous coding agent for VS Code that runs on your own Azure OpenAI deployment.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "internal",
   "private": true,
   "license": "Apache-2.0",
@@ -206,6 +206,14 @@
           ],
           "default": "ask",
           "markdownDescription": "How to treat commands that change a Salesforce org (deploy, data create/update/delete, anonymous Apex). `ask` requires approval every time; `block` refuses them."
+        },
+        "forge.readOnlyHelpers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Workspace-relative Python helper paths that are explicitly allowed to authenticate internally for remote read-only investigations. Forge still asks before every invocation; helpers must not print or persist credentials, register CLI sessions, or change the remote system."
         },
         "forge.protectedPaths": {
           "type": "array",

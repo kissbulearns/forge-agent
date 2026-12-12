@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { classifyCommand, commandPrefix } from './commands';
+import { classifyCommand, commandPrefix, configuredReadOnlyHelper } from './commands';
 import { matchGlob, walk } from './glob';
 import type { ToolSpec } from './llm';
 import { assertWritable, GuardError, isSensitivePath, resolveInWorkspace } from './paths';
@@ -406,6 +406,20 @@ const editFile: Tool = {
   },
 };
 
+/** Redacts common credential-bearing fields before command output reaches the model. */
+export function redactCommandOutput(text: string): string {
+  return text
+    .replace(
+      /(\b(?:password|passwd|secret|client[_ -]?secret|security[_ -]?token|access[_ -]?token|refresh[_ -]?token|session[_ -]?id|api[_ -]?key|username)\b\s*[:=]\s*)(["']?)([^"',\s}\]]+)\2/gi,
+      '$1$2[REDACTED]$2',
+    )
+    .replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
+    .replace(
+      /(<(?:[\w.-]+:)?(?:password|passwd|secret|securityToken|accessToken|refreshToken|sessionId|clientSecret|apiKey|username)[^>]*>)[\s\S]*?(<\/(?:[\w.-]+:)?(?:password|passwd|secret|securityToken|accessToken|refreshToken|sessionId|clientSecret|apiKey|username)>)/gi,
+      '$1[REDACTED]$2',
+    );
+}
+
 const runCommand: Tool = {
   name: 'run_command',
   kind: 'command',
@@ -426,22 +440,31 @@ const runCommand: Tool = {
     const command = String(a.command ?? '').trim();
     const cls = classifyCommand(command, { orgWrites: ctx.policy.orgWrites });
     if (cls.level === 'blocked') throw new GuardError(cls.reason ?? 'This command is not allowed.');
-    if (ctx.readOnly && cls.level !== 'safe') {
-      throw new GuardError('Read-only mode: only read-only commands can run. Report the command you wanted so the user can decide.');
-    }
     const cwd = a.cwd ? resolveInWorkspace(ctx.root, a.cwd).abs : ctx.root;
+    const helper = configuredReadOnlyHelper(command, ctx.root, cwd, ctx.policy.readOnlyHelpers);
+    if (ctx.readOnly && cls.level !== 'safe') {
+      throw new GuardError(
+        helper
+          ? 'This delegated helper may write local evidence. Switch to Agent mode so Forge can ask for approval before running it.'
+          : 'Read-only mode: only read-only commands can run. Report the command you wanted so the user can decide.',
+      );
+    }
     const prefix = commandPrefix(command);
+    const delegatedReason = helper
+      ? `Runs configured read-only helper "${helper}". It may consume credentials internally; verify its source writes no secrets, performs no Salesforce changes, and only saves scoped evidence.`
+      : undefined;
     const auto =
-      (cls.level === 'safe' && ctx.policy.autoApproveSafeCommands) ||
-      (cls.level !== 'danger' && (ctx.policy.autoApproveAllCommands || ctx.session.allowedPrefixes.has(prefix)));
+      !helper &&
+      ((cls.level === 'safe' && ctx.policy.autoApproveSafeCommands) ||
+        (cls.level !== 'danger' && (ctx.policy.autoApproveAllCommands || ctx.session.allowedPrefixes.has(prefix))));
     if (!auto) {
       const d = await ctx.approve({
         kind: 'command',
         danger: cls.level === 'danger',
-        reason: cls.reason,
-        canAlways: cls.level !== 'danger' && !!prefix,
+        reason: delegatedReason ?? cls.reason,
+        canAlways: !helper && cls.level !== 'danger' && !!prefix,
       });
-      if (d.decision === 'always') ctx.session.allowedPrefixes.add(prefix);
+      if (d.decision === 'always' && !helper) ctx.session.allowedPrefixes.add(prefix);
     }
     const timeoutMs = Math.min(1800, Math.max(1, Math.floor(a.timeout_seconds ?? ctx.policy.commandTimeoutSeconds))) * 1000;
     let live = '';
@@ -455,11 +478,11 @@ const runCommand: Tool = {
         const now = Date.now();
         if (now - last > 150) {
           last = now;
-          ctx.update({ output: live });
+          ctx.update({ output: redactCommandOutput(live) });
         }
       },
     });
-    const out = res.output.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').trimEnd();
+    const out = redactCommandOutput(res.output.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')).trimEnd();
     const status = res.timedOut
       ? `Timed out after ${timeoutMs / 1000}s and was stopped.`
       : res.exitCode === 0

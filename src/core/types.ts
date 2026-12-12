@@ -92,6 +92,8 @@ export interface Policy {
   autoApproveSafeCommands: boolean;
   autoApproveAllCommands: boolean;
   orgWrites: 'ask' | 'block';
+  /** Workspace-relative scripts that may perform explicitly delegated, remote read-only investigations. */
+  readOnlyHelpers: string[];
   protectedPaths: string[];
   maxTurns: number;
   commandTimeoutSeconds: number;
@@ -103,6 +105,7 @@ export const defaultPolicy = (): Policy => ({
   autoApproveSafeCommands: true,
   autoApproveAllCommands: false,
   orgWrites: 'ask',
+  readOnlyHelpers: [],
   protectedPaths: [],
   maxTurns: 150,
   commandTimeoutSeconds: 120,
